@@ -619,8 +619,11 @@ int main(int argc, char **argv) {
   free(ui.bookmarks);
   if (ui.no_wrapper) {
     endwin();
-    fprintf(stderr, "menucd: can't change the shell's directory without its shell function; "
-                    "see README.md\n");
+    fputs("menucd: can't change the shell's directory without its shell function.\n"
+          "Add this line to ~/.bashrc, ~/.zshrc, or ~/.profile, then open a new terminal:\n"
+          "\n"
+          "  eval \"$(command menucd --init)\"\n",
+          stderr);
     return 1;
   }
   return 0;
