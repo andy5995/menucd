@@ -23,22 +23,6 @@ add_project_arguments(cc.get_supported_arguments(extra_flags), language: 'c')
 conf = configuration_data()
 conf.set_quoted('VERSION', meson.project_version())
 
-check_headers = [
-    ['ncursesw/menu.h', 'HAVE_NCURSESW_MENU_H'],
-    ['ncurses/menu.h', 'HAVE_NCURSES_MENU_H'],
-    ['menu.h', 'HAVE_MENU_H'],
-    ['ncursesw/curses.h', 'HAVE_NCURSESW_CURSES_H'],
-    ['ncurses/curses.h', 'HAVE_NCURSES_CURSES_H'],
-    ['ncurses.h', 'HAVE_NCURSES_H'],
-    ['curses.h', 'HAVE_CURSES_H'],
-]
-
-foreach h : check_headers
-    if cc.has_header(h[0])
-        conf.set(h[1], 1)
-    endif
-endforeach
-
 dep_curses = dependency('ncursesw', required: false)
 if not dep_curses.found()
     dep_curses = dependency('curses')
@@ -54,6 +38,22 @@ if not dep_menu.found()
         endif
     endif
 endif
+
+check_headers = [
+    ['ncursesw/menu.h', 'HAVE_NCURSESW_MENU_H'],
+    ['ncurses/menu.h', 'HAVE_NCURSES_MENU_H'],
+    ['menu.h', 'HAVE_MENU_H'],
+    ['ncursesw/curses.h', 'HAVE_NCURSESW_CURSES_H'],
+    ['ncurses/curses.h', 'HAVE_NCURSES_CURSES_H'],
+    ['ncurses.h', 'HAVE_NCURSES_H'],
+    ['curses.h', 'HAVE_CURSES_H'],
+]
+
+foreach h : check_headers
+    if cc.has_header(h[0], dependencies: [dep_curses, dep_menu])
+        conf.set(h[1], 1)
+    endif
+endforeach
 
 config_h = configure_file(output: 'config.h', configuration: conf)
 
@@ -73,8 +73,5 @@ menucd_exe = executable(
 
 test('version', menucd_exe, args: ['-v'])
 
-unit_tests = ['core']
-foreach t : unit_tests
-    exe = executable('test_' + t, 'test_' + t + '.c', link_with: core_lib)
-    test(t, exe)
-endforeach
+test_core = executable('test_core', 'test_core.c', link_with: core_lib)
+test('core', test_core)
