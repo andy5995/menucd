@@ -38,14 +38,13 @@ to your `~/.profile`, `~/.bashrc`, `~/.zshrc`, etc:
 
 ```sh
 menucd() {
-  cdfile="${XDG_RUNTIME_DIR:-/tmp}/menucd.cd.exit"
-  rm -f "$cdfile"
-  command menucd "$@"
+  cdfile="$(mktemp "${TMPDIR:-/tmp}/menucd.XXXXXX")" || return
+  MENUCD_CD_FILE="$cdfile" command menucd "$@"
   ret=$?
-  if [ -r "$cdfile" ]; then
-    cd "$(cat "$cdfile")" || return
-    rm -f "$cdfile"
+  if [ -s "$cdfile" ]; then
+    cd "$(cat "$cdfile")" || ret=$?
   fi
+  rm -f "$cdfile"
   return $ret
 }
 ```
@@ -70,7 +69,7 @@ opens the menu there instead of the current directory.
 | `s` | save the current directory as a bookmark |
 | `d` | delete the bookmark under the cursor (asks first) |
 | `/` | search — filter the list as you type (Enter accepts, ESC clears) |
-| `q` | quit, returning your shell to the selected directory |
+| `q` | quit and leave your shell in the directory shown as `PWD` |
 | `x` / ESC | cancel — quit without changing directory |
 | `?` | show this key-binding help inside the program |
 

@@ -13,6 +13,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -64,8 +65,67 @@ int ci_contains(const char *hay, const char *needle) {
   return 0;
 }
 
+char *fit_path(const char *path, int cols) {
+  char *text = xstrdup(path);
+  size_t len = strlen(text);
+  int *widths = xcalloc(len + 1, sizeof *widths); // by byte; 0 inside a character
+  int total = 0;
+
+  mbstate_t state;
+  memset(&state, 0, sizeof state);
+  for (size_t i = 0; i < len;) {
+    wchar_t wc;
+    size_t n = mbrtowc(&wc, text + i, len - i, &state);
+    int w = -1;
+    if (n == (size_t)-1 || n == (size_t)-2) {
+      memset(&state, 0, sizeof state);
+      n = 1;
+    } else {
+      w = wcwidth(wc);
+    }
+    if (w < 0) {
+      // Not printable: show one '?' per byte.
+      for (size_t k = 0; k < n; k++) {
+        text[i + k] = '?';
+        widths[i + k] = 1;
+      }
+      w = (int)n;
+    } else {
+      widths[i] = w;
+    }
+    total += w;
+    i += n;
+  }
+
+  size_t start = 0;
+  const char *mark = "";
+  if (total > cols) {
+    if (cols > 3) {
+      mark = "...";
+      cols -= 3;
+    }
+    // Stop only at the start of a character, past any zero-width ones.
+    while (start < len && (total > cols || widths[start] == 0))
+      total -= widths[start++];
+  }
+
+  char *out = xmalloc(strlen(mark) + len - start + 1);
+  sprintf(out, "%s%s", mark, text + start);
+  free(widths);
+  free(text);
+  return out;
+}
+
 static int cmp_name(const void *a, const void *b) {
   return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+int change_dir(const char *path) {
+  DIR *d = opendir(path);
+  if (d == NULL)
+    return -1;
+  closedir(d);
+  return chdir(path);
 }
 
 char **read_dirs(size_t *n_out) {
@@ -147,19 +207,21 @@ char *save_file_path(void) {
   return p;
 }
 
-void migrate_old_save(const char *new_path) {
+int migrate_old_save(const char *new_path) {
   const char *home = getenv("HOME");
   if (home == NULL)
-    return;
+    return 0;
 
   char *old = xmalloc(strlen(home) + strlen("/.menucd-save") + 1);
   sprintf(old, "%s/.menucd-save", home);
 
   struct stat st;
+  int rc = 0;
   if (stat(new_path, &st) != 0 && stat(old, &st) == 0)
-    rename(old, new_path);
+    rc = rename(old, new_path);
 
   free(old);
+  return rc;
 }
 
 char **load_bookmarks(const char *path, size_t *n_out) {
@@ -196,51 +258,94 @@ char **load_bookmarks(const char *path, size_t *n_out) {
   return a;
 }
 
-void save_bookmark(const char *path, const char *dir) {
-  if (path == NULL)
-    return;
+// Close f; a write that failed earlier counts as a failure too.
+static int close_written(FILE *f) {
+  int failed = ferror(f);
+  return (fclose(f) != 0 || failed) ? -1 : 0;
+}
+
+static void unlink_keep_errno(const char *path) {
+  int err = errno;
+  unlink(path);
+  errno = err;
+}
+
+int save_bookmark(const char *path, const char *dir) {
+  if (path == NULL) {
+    errno = ENOENT;
+    return -1;
+  }
+  if (dir[strcspn(dir, "\n")] != '\0') {
+    errno = EINVAL;
+    return -1;
+  }
 
   FILE *f = fopen(path, "a");
   if (f == NULL)
-    return;
+    return -1;
 
   fprintf(f, "%s\n", dir);
-  fclose(f);
+  return close_written(f);
 }
 
-void rewrite_bookmarks(const char *path, char **bm, size_t n) {
-  if (path == NULL)
-    return;
+int rewrite_bookmarks(const char *path, char **bm, size_t n) {
+  if (path == NULL) {
+    errno = ENOENT;
+    return -1;
+  }
 
-  FILE *f = fopen(path, "w");
-  if (f == NULL)
-    return;
+  // Replace the file only once the new one is complete, so a full disk can't
+  // lose the bookmarks. realpath() keeps a symlinked bookmarks file a symlink.
+  char *real = realpath(path, NULL);
+  if (real == NULL)
+    return -1;
+  char *tmp = xmalloc(strlen(real) + strlen(".tmp") + 1);
+  sprintf(tmp, "%s.tmp", real);
 
-  for (size_t i = 0; i < n; i++)
-    fprintf(f, "%s\n", bm[i]);
-  fclose(f);
+  int rc = -1;
+  struct stat st;
+  FILE *f = stat(real, &st) == 0 ? fopen(tmp, "w") : NULL;
+  if (f != NULL) {
+    int mode_rc = fchmod(fileno(f), st.st_mode & 07777);
+    for (size_t i = 0; mode_rc == 0 && i < n; i++)
+      fprintf(f, "%s\n", bm[i]);
+    rc = close_written(f);
+    if (mode_rc != 0)
+      rc = -1;
+    if (rc == 0)
+      rc = rename(tmp, real);
+    if (rc != 0)
+      unlink_keep_errno(tmp);
+  }
+  free(tmp);
+  free(real);
+  return rc;
 }
 
-void cd_exit_path(char *buf, size_t n) {
-  const char *rt = getenv("XDG_RUNTIME_DIR");
-  if (rt != NULL && rt[0] == '/')
-    snprintf(buf, n, "%s/menucd.cd.exit", rt);
-  else
-    snprintf(buf, n, "/tmp/menucd.cd.exit");
-}
-
-void quit_to_pwd(void) {
+int quit_to_pwd(void) {
   char cwd[PATH_MAX];
   if (getcwd(cwd, sizeof cwd) == NULL)
-    return;
+    return -1;
+  // The wrapper's $(cat ...) strips trailing newlines, so it would cd elsewhere.
+  if (cwd[strlen(cwd) - 1] == '\n') {
+    errno = EINVAL;
+    return -1;
+  }
 
-  char path[PATH_MAX];
-  cd_exit_path(path, sizeof path);
+  const char *path = getenv(CD_FILE_ENV);
+  if (path == NULL) {
+    errno = ENOENT;
+    return -1;
+  }
 
   FILE *f = fopen(path, "w");
   if (f == NULL)
-    return;
+    return -1;
 
   fprintf(f, "%s\n", cwd);
-  fclose(f);
+  if (close_written(f) != 0) {
+    unlink_keep_errno(path); // the wrapper would cd to a partial path
+    return -1;
+  }
+  return 0;
 }

@@ -4,10 +4,15 @@
 
 #include "core.h"
 
+// The tests are assert() calls, so keep them in a -Db_ndebug=true build.
+#undef NDEBUG
 #include <assert.h>
+#include <errno.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void data_dir_xdg(void) {
@@ -37,22 +42,49 @@ static void data_dir_relative_xdg_ignored(void) {
   unsetenv("XDG_DATA_HOME");
 }
 
-static void runtime_dir_path(void) {
-  char buf[256];
-  setenv("XDG_RUNTIME_DIR", "/run/u", 1);
-  cd_exit_path(buf, sizeof buf);
-  assert(strcmp(buf, "/run/u/menucd.cd.exit") == 0);
+static void quit_uses_wrapper_file(void) {
+  unsetenv(CD_FILE_ENV);
+  assert(quit_to_pwd() == -1);
 
-  unsetenv("XDG_RUNTIME_DIR");
-  cd_exit_path(buf, sizeof buf);
-  assert(strcmp(buf, "/tmp/menucd.cd.exit") == 0);
+  const char *p = "/tmp/menucd_unit_cd";
+  char cwd[4096], line[4096];
+  assert(getcwd(cwd, sizeof cwd) != NULL);
+  setenv(CD_FILE_ENV, p, 1);
+  assert(quit_to_pwd() == 0);
+  FILE *f = fopen(p, "r");
+  assert(f != NULL && fgets(line, sizeof line, f) != NULL);
+  fclose(f);
+  line[strcspn(line, "\n")] = '\0';
+  assert(strcmp(line, cwd) == 0);
+  unlink(p);
+  unsetenv(CD_FILE_ENV);
+}
+
+static void check_fit(const char *path, int cols, const char *want) {
+  char *got = fit_path(path, cols);
+  assert(strcmp(got, want) == 0);
+  free(got);
+}
+
+static void fit_path_columns(void) {
+  check_fit("/usr/share/doc", 14, "/usr/share/doc");
+  check_fit("/usr/share/doc", 10, "...are/doc");
+  check_fit("/a\nb", 10, "/a?b");
+
+  // Three bytes and two columns each. Skipped where no UTF-8 locale exists.
+  if (setlocale(LC_CTYPE, "C.UTF-8") == NULL && setlocale(LC_CTYPE, "en_US.UTF-8") == NULL)
+    return;
+  check_fit("/\u65e5\u672c\u8a9e", 7, "/\u65e5\u672c\u8a9e");
+  check_fit("/\u65e5\u672c\u8a9e", 6, "...\u8a9e");
+  check_fit("/\xe9", 7, "/?");
+  setlocale(LC_CTYPE, "C");
 }
 
 static void bookmark_roundtrip(void) {
   const char *p = "/tmp/menucd_unit_bm";
   unlink(p);
-  save_bookmark(p, "/a");
-  save_bookmark(p, "/b with space");
+  assert(save_bookmark(p, "/a") == 0);
+  assert(save_bookmark(p, "/b with space") == 0);
 
   size_t n = 0;
   char **bm = load_bookmarks(p, &n);
@@ -60,10 +92,28 @@ static void bookmark_roundtrip(void) {
   assert(strcmp(bm[0], "/a") == 0);
   assert(strcmp(bm[1], "/b with space") == 0);
 
+  struct stat st;
+  assert(chmod(p, 0600) == 0);
+  assert(rewrite_bookmarks(p, bm + 1, 1) == 0);
+  assert(stat(p, &st) == 0 && (st.st_mode & 0777) == 0600);
   for (size_t i = 0; i < n; i++)
     free(bm[i]);
   free(bm);
+
+  bm = load_bookmarks(p, &n);
+  assert(n == 1);
+  assert(strcmp(bm[0], "/b with space") == 0);
+  free(bm[0]);
+  free(bm);
   unlink(p);
+}
+
+static void save_failure_reported(void) {
+  assert(save_bookmark("/tmp/menucd_no_such_dir_xyz/bm", "/a") == -1);
+  assert(errno == ENOENT);
+  assert(save_bookmark("/tmp/menucd_unit_nl", "/a\nb") == -1);
+  assert(errno == EINVAL);
+  assert(rewrite_bookmarks("/tmp/menucd_no_such_dir_xyz/bm", NULL, 0) == -1);
 }
 
 static void ci_match(void) {
@@ -89,9 +139,11 @@ static const struct {
     {"data_dir_xdg", data_dir_xdg},
     {"data_dir_home_fallback", data_dir_home_fallback},
     {"data_dir_relative_xdg_ignored", data_dir_relative_xdg_ignored},
-    {"runtime_dir_path", runtime_dir_path},
+    {"quit_uses_wrapper_file", quit_uses_wrapper_file},
+    {"fit_path_columns", fit_path_columns},
     {"ci_match", ci_match},
     {"bookmark_roundtrip", bookmark_roundtrip},
+    {"save_failure_reported", save_failure_reported},
     {"load_missing_is_empty", load_missing_is_empty},
 };
 
