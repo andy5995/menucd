@@ -26,7 +26,7 @@ Runs on Linux, the BSDs, and macOS. It won't run from the native Windows console
 ```sh
 meson setup _build
 meson compile -C _build
-meson install -C _build   # optional — installs the menucd binary
+meson install -C _build   # optional
 ```
 
 ## Usage

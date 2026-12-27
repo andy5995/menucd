@@ -71,6 +71,12 @@ menucd_exe = executable(
     install: true,
 )
 
+install_data(
+    'LICENSE',
+    'licenses/ncurses.txt',
+    install_dir: get_option('datadir') / 'licenses' / meson.project_name(),
+)
+
 test('version', menucd_exe, args: ['-v'])
 
 test_core = executable('test_core', 'test_core.c', link_with: core_lib)
