@@ -310,9 +310,28 @@ static void delete_bookmark(ui_state *ui, listing *l, const entry *en, const cha
     report_error(ui, "Bookmark not deleted", errno);
 }
 
+// The shell function that does the actual cd, printed by --init. It must work
+// in any POSIX shell.
+static const char shell_function[] = //
+    "menucd() {\n"
+    "  cdfile=\"$(mktemp \"${TMPDIR:-/tmp}/menucd.XXXXXX\")\" || return\n"
+    "  " CD_FILE_ENV "=\"$cdfile\" command menucd \"$@\"\n"
+    "  ret=$?\n"
+    "  if [ -s \"$cdfile\" ]; then\n"
+    "    cd \"$(cat \"$cdfile\")\" || ret=$?\n"
+    "  fi\n"
+    "  rm -f \"$cdfile\"\n"
+    "  return $ret\n"
+    "}\n";
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "-v") == 0) {
     printf("menucd %s\n", VERSION);
+    return 0;
+  }
+
+  if (argc > 1 && strcmp(argv[1], "--init") == 0) {
+    fputs(shell_function, stdout);
     return 0;
   }
 
@@ -485,8 +504,8 @@ int main(int argc, char **argv) {
   free(sf);
   if (no_wrapper) {
     endwin();
-    fprintf(stderr, "menucd: can't change the shell's directory without the shell function "
-                    "from README.md\n");
+    fprintf(stderr, "menucd: can't change the shell's directory without its shell function; "
+                    "see README.md\n");
     return 1;
   }
   return 0;

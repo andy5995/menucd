@@ -29,32 +29,18 @@ meson install -C _build   # optional — installs the menucd binary
 
 ## Usage
 
-`menucd` runs as a small wrapper shell function so it can change your
-*current* shell's directory. A child process can't do that on its own, so the
-binary hands the chosen directory back through a file that the function reads.
+A program can't change the directory of the shell that started it, so `menucd`
+needs a small shell function. `menucd --init` prints that function.
 
-After installing the `menucd` binary (e.g. `meson install`), add this function
-to your `~/.profile`, `~/.bashrc`, `~/.zshrc`, etc:
+After installing the `menucd` binary, add this line to your `~/.bashrc`,
+`~/.zshrc`, or `~/.profile`:
 
 ```sh
-menucd() {
-  cdfile="$(mktemp "${TMPDIR:-/tmp}/menucd.XXXXXX")" || return
-  MENUCD_CD_FILE="$cdfile" command menucd "$@"
-  ret=$?
-  if [ -s "$cdfile" ]; then
-    cd "$(cat "$cdfile")" || ret=$?
-  fi
-  rm -f "$cdfile"
-  return $ret
-}
+eval "$(command menucd --init)"
 ```
 
-Reload your shell config:
-
-    source ~/.profile
-
-Then run `menucd`. Running the binary directly works, but it can't change your
-shell's directory without this wrapper.
+Open a new terminal, then run `menucd`. If you added the function itself in an
+earlier version, replace it with this line.
 
 You can pass a starting directory as the first argument — `menucd ~/projects`
 opens the menu there instead of the current directory.

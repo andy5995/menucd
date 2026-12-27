@@ -75,3 +75,10 @@ test('version', menucd_exe, args: ['-v'])
 
 test_core = executable('test_core', 'test_core.c', link_with: core_lib)
 test('core', test_core)
+
+test_quit = executable('test_quit', 'test_quit.c', link_with: core_lib)
+test(
+    'wrapper',
+    find_program('sh'),
+    args: [files('test_wrapper.sh'), menucd_exe, test_quit],
+)

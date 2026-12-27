@@ -1,8 +1,8 @@
 v0.3.0
 
   * rewrite as a C/ncurses program; no longer needs dialog
-  * the shell wrapper function changed; replace your old one with the one in
-    README.md
+  * the shell function now comes from 'menucd --init'; replace your old one
+    (see README.md)
   + filter the listing as you type ('/' to search)
   + delete saved bookmarks ('d')
   + Backspace moves up to the parent directory
