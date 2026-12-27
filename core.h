@@ -10,11 +10,14 @@ void *xmalloc_at(size_t size, const char *func, int line);
 void *xcalloc_at(size_t n, size_t size, const char *func, int line);
 void *xrealloc_at(void *ptr, size_t size, const char *func, int line);
 char *xstrdup_at(const char *s, const char *func, int line);
+__attribute__((format(printf, 3, 4))) char *xasprintf_at(const char *func, int line,
+                                                         const char *fmt, ...);
 
 #define xmalloc(size) xmalloc_at((size), __func__, __LINE__)
 #define xcalloc(n, size) xcalloc_at((n), (size), __func__, __LINE__)
 #define xrealloc(ptr, size) xrealloc_at((ptr), (size), __func__, __LINE__)
 #define xstrdup(s) xstrdup_at((s), __func__, __LINE__)
+#define xasprintf(...) xasprintf_at(__func__, __LINE__, __VA_ARGS__)
 
 // Create every component of path (like mkdir -p), mode 0700.
 int mkdir_p(const char *path);

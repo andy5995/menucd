@@ -73,6 +73,11 @@ typedef struct {
   int search_mode;
   char query[128];
   char status[256]; // shown in the bottom bar until the next key press
+  int running;
+  int no_wrapper;     // 'q' was pressed without the shell function
+  char *bookmarks;    // the bookmarks file, or NULL
+  char cwd[PATH_MAX]; // "?" when it can't be read
+  int cwd_err;        // errno from reading cwd, or 0
 } ui_state;
 
 static void init_colors(void) {
@@ -166,8 +171,7 @@ static entry *add_entry(listing *l, etype type, const char *prefix, const char *
                         const char *path) {
   entry *en = &l->entries[l->n_entries++];
   en->type = type;
-  en->display = xmalloc(strlen(prefix) + strlen(text) + 1);
-  sprintf(en->display, "%s%s", prefix, text);
+  en->display = xasprintf("%s%s", prefix, text);
   en->path = path ? xstrdup(path) : NULL;
   return en;
 }
@@ -295,7 +299,7 @@ static int go_to(ui_state *ui, const char *path) {
 }
 
 // Ask, then delete the bookmark behind en. The listing must be rebuilt after.
-static void delete_bookmark(ui_state *ui, listing *l, const entry *en, const char *bookmarks) {
+static void delete_bookmark(ui_state *ui, listing *l, const entry *en) {
   draw_bar(LINES - 1, footer_attr(ui), " Delete bookmark? (y/n)  %s", en->path);
   refresh();
   int a = getch();
@@ -306,8 +310,73 @@ static void delete_bookmark(ui_state *ui, listing *l, const entry *en, const cha
   l->n_bm--;
   for (size_t i = en->bm_index; i < l->n_bm; i++)
     l->bm[i] = l->bm[i + 1];
-  if (rewrite_bookmarks(bookmarks, l->bm, l->n_bm) != 0)
+  if (rewrite_bookmarks(ui->bookmarks, l->bm, l->n_bm) != 0)
     report_error(ui, "Bookmark not deleted", errno);
+}
+
+static void read_cwd(ui_state *ui) {
+  ui->cwd_err = getcwd(ui->cwd, sizeof ui->cwd) == NULL ? errno : 0;
+  if (ui->cwd_err)
+    strcpy(ui->cwd, "?");
+}
+
+static int has_parent(const ui_state *ui) { return strcmp(ui->cwd, "/") != 0; }
+
+static void draw_header(const ui_state *ui) {
+  draw_bar(0, ui->color ? COLOR_PAIR(PAIR_BAR) | A_BOLD : A_NORMAL, " menucd %s", VERSION);
+  attron(A_BOLD);
+  mvprintw(1, 0, "PWD: ");
+  int room = COLS - getcurx(stdscr);
+  if (room > 0) {
+    char *shown = fit_path(ui->cwd, room); // don't wrap onto the menu
+    addstr(shown);
+    free(shown);
+  }
+  attroff(A_BOLD);
+}
+
+// Handle a key outside search mode. en is the selected row, or NULL. Returns 1
+// when the listing must be rebuilt.
+static int normal_key(ui_state *ui, listing *l, const entry *en, int c) {
+  switch (c) {
+  case KEY_BACKSPACE: // go up, like selecting ".."
+  case 127:
+  case 8:
+    return has_parent(ui) && go_to(ui, "..");
+  case '/':
+    ui->search_mode = 1;
+    return 1;
+  case '?':
+    show_help();
+    return 1;
+  case '\n':
+    return en != NULL && en->path != NULL && go_to(ui, en->path);
+  case 's': {
+    int err = ui->cwd_err;
+    if (err == 0 && save_bookmark(ui->bookmarks, ui->cwd) != 0)
+      err = errno;
+    if (err != 0)
+      report_error(ui, "Bookmark not saved", err);
+    return err == 0;
+  }
+  case 'd':
+    if (en == NULL || en->type != E_BOOKMARK)
+      return 0;
+    delete_bookmark(ui, l, en);
+    return 1;
+  case 'q':
+    ui->no_wrapper = getenv(CD_FILE_ENV) == NULL;
+    if (ui->no_wrapper || quit_to_pwd() == 0)
+      ui->running = 0;
+    else
+      report_error(ui, "Cannot quit to PWD (x to cancel)", errno);
+    return 0;
+  case 27: // ESC
+  case 'x':
+    ui->running = 0;
+    return 0;
+  }
+  return 0;
 }
 
 // The shell function that does the actual cd, printed by --init. It must work
@@ -360,27 +429,22 @@ int main(int argc, char **argv) {
   ui_state ui = {0};
   ui.color = has_colors();
 
-  char *sf = save_file_path();
-  if (sf != NULL && migrate_old_save(sf) != 0)
+  ui.running = 1;
+  ui.bookmarks = save_file_path();
+  if (ui.bookmarks != NULL && migrate_old_save(ui.bookmarks) != 0)
     report_error(&ui, "Could not move ~/.menucd-save", errno);
-  else if (sf != NULL && access(sf, R_OK) != 0 && errno != ENOENT)
+  else if (ui.bookmarks != NULL && access(ui.bookmarks, R_OK) != 0 && errno != ENOENT)
     report_error(&ui, "Cannot read bookmarks", errno);
 
-  int no_wrapper = 0;
-  int running = 1;
-  while (running) {
-    char cwd[PATH_MAX];
-    int cwd_err = getcwd(cwd, sizeof cwd) == NULL ? errno : 0;
-    if (cwd_err)
-      strcpy(cwd, "?");
-    int have_parent = (strcmp(cwd, "/") != 0);
+  while (ui.running) {
+    read_cwd(&ui);
 
     listing l;
-    if (build_listing(&l, sf, ui.query, have_parent) != 0) {
+    if (build_listing(&l, ui.bookmarks, ui.query, has_parent(&ui)) != 0) {
       int err = errno;
       endwin(); // leave the alternate screen, or the message is lost with it
-      fprintf(stderr, "menucd: %s: %s\n", cwd, strerror(err));
-      free(sf);
+      fprintf(stderr, "menucd: %s: %s\n", ui.cwd, strerror(err));
+      free(ui.bookmarks);
       return 1;
     }
 
@@ -405,16 +469,7 @@ int main(int argc, char **argv) {
     set_menu_sub(menu, sub);
 
     erase();
-    draw_bar(0, ui.color ? COLOR_PAIR(PAIR_BAR) | A_BOLD : A_NORMAL, " menucd %s", VERSION);
-    attron(A_BOLD);
-    mvprintw(1, 0, "PWD: ");
-    int room = COLS - getcurx(stdscr);
-    if (room > 0) {
-      char *shown = fit_path(cwd, room); // don't wrap onto the menu
-      addstr(shown);
-      free(shown);
-    }
-    attroff(A_BOLD);
+    draw_header(&ui);
     draw_footer(&ui);
 
     post_menu(menu);
@@ -422,7 +477,7 @@ int main(int argc, char **argv) {
     wrefresh(sub);
 
     int rebuild = 0;
-    while (running && !rebuild) {
+    while (ui.running && !rebuild) {
       int c = getch();
       if (c == KEY_RESIZE) {
         rebuild = 1;
@@ -434,61 +489,10 @@ int main(int argc, char **argv) {
         refresh();
       }
 
-      if (navigate(menu, c)) {
-        // The selection moved; the wrefresh below shows it.
-      } else if (ui.search_mode) {
-        rebuild = search_key(&ui, c);
-      } else {
-        entry *en = current_entry(menu);
-        switch (c) {
-        case KEY_BACKSPACE: // go up, like selecting ".."
-        case 127:
-        case 8:
-          if (have_parent)
-            rebuild = go_to(&ui, "..");
-          break;
-        case '/':
-          ui.search_mode = 1;
-          rebuild = 1;
-          break;
-        case '?':
-          show_help();
-          rebuild = 1;
-          break;
-        case '\n':
-          if (en != NULL && en->path != NULL)
-            rebuild = go_to(&ui, en->path);
-          break;
-        case 's':
-          if (cwd_err)
-            report_error(&ui, "Bookmark not saved", cwd_err);
-          else if (save_bookmark(sf, cwd) != 0)
-            report_error(&ui, "Bookmark not saved", errno);
-          else
-            rebuild = 1;
-          break;
-        case 'd':
-          if (en != NULL && en->type == E_BOOKMARK) {
-            delete_bookmark(&ui, &l, en, sf);
-            rebuild = 1;
-          }
-          break;
-        case 'q':
-          if (getenv(CD_FILE_ENV) == NULL) {
-            no_wrapper = 1;
-            running = 0;
-          } else if (quit_to_pwd() != 0)
-            report_error(&ui, "Cannot quit to PWD (x to cancel)", errno);
-          else
-            running = 0;
-          break;
-        case 27: // ESC
-        case 'x':
-          running = 0;
-          break;
-        }
-      }
-      if (running && !rebuild)
+      if (!navigate(menu, c))
+        rebuild = ui.search_mode ? search_key(&ui, c) : normal_key(&ui, &l, current_entry(menu), c);
+
+      if (ui.running && !rebuild)
         wrefresh(sub);
     }
 
@@ -501,8 +505,8 @@ int main(int argc, char **argv) {
     free_listing(&l);
   }
 
-  free(sf);
-  if (no_wrapper) {
+  free(ui.bookmarks);
+  if (ui.no_wrapper) {
     endwin();
     fprintf(stderr, "menucd: can't change the shell's directory without its shell function; "
                     "see README.md\n");

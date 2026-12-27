@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,19 @@ char *xstrdup_at(const char *s, const char *func, int line) {
   char *p = strdup(s);
   if (p == NULL)
     fatal_oom(func, line);
+  return p;
+}
+
+char *xasprintf_at(const char *func, int line, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int len = vsnprintf(NULL, 0, fmt, ap);
+  va_end(ap);
+
+  char *p = xmalloc_at((size_t)len + 1, func, line);
+  va_start(ap, fmt);
+  vsnprintf(p, (size_t)len + 1, fmt, ap);
+  va_end(ap);
   return p;
 }
 
@@ -109,8 +123,7 @@ char *fit_path(const char *path, int cols) {
       total -= widths[start++];
   }
 
-  char *out = xmalloc(strlen(mark) + len - start + 1);
-  sprintf(out, "%s%s", mark, text + start);
+  char *out = xasprintf("%s%s", mark, text + start);
   free(widths);
   free(text);
   return out;
@@ -185,12 +198,10 @@ char *data_dir(void) {
     const char *home = getenv("HOME");
     if (home == NULL)
       return NULL;
-    base = xmalloc(strlen(home) + strlen("/.local/share") + 1);
-    sprintf(base, "%s/.local/share", home);
+    base = xasprintf("%s/.local/share", home);
   }
 
-  char *dir = xmalloc(strlen(base) + strlen("/menucd") + 1);
-  sprintf(dir, "%s/menucd", base);
+  char *dir = xasprintf("%s/menucd", base);
   free(base);
   return dir;
 }
@@ -201,8 +212,7 @@ char *save_file_path(void) {
     return NULL;
 
   mkdir_p(dir);
-  char *p = xmalloc(strlen(dir) + strlen("/bookmarks") + 1);
-  sprintf(p, "%s/bookmarks", dir);
+  char *p = xasprintf("%s/bookmarks", dir);
   free(dir);
   return p;
 }
@@ -212,8 +222,7 @@ int migrate_old_save(const char *new_path) {
   if (home == NULL)
     return 0;
 
-  char *old = xmalloc(strlen(home) + strlen("/.menucd-save") + 1);
-  sprintf(old, "%s/.menucd-save", home);
+  char *old = xasprintf("%s/.menucd-save", home);
 
   struct stat st;
   int rc = 0;
@@ -299,8 +308,7 @@ int rewrite_bookmarks(const char *path, char **bm, size_t n) {
   char *real = realpath(path, NULL);
   if (real == NULL)
     return -1;
-  char *tmp = xmalloc(strlen(real) + strlen(".tmp") + 1);
-  sprintf(tmp, "%s.tmp", real);
+  char *tmp = xasprintf("%s.tmp", real);
 
   int rc = -1;
   struct stat st;
