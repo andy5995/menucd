@@ -7,6 +7,7 @@ v0.3.0
   + delete saved bookmarks ('d')
   + Backspace moves up to the parent directory
   + give a starting directory as the first argument
+  + list only the git worktrees of the current repository ('w')
   + key-binding help inside the program ('?')
   + colorized display
   * store bookmarks in $XDG_DATA_HOME/menucd (migrated from ~/.menucd-save)

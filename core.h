@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdio.h>
 
 // Allocation wrappers that abort (with a strerror message) when malloc
 // returns NULL, so callers never branch on OOM.
@@ -40,6 +41,9 @@ int migrate_old_save(const char *new_path);
 // A longer path loses its start, marked with "...". Unprintable bytes become '?'.
 char *fit_path(const char *path, int cols);
 
+// Screen columns text takes in the current locale, counted as fit_path does.
+int text_width(const char *text);
+
 // Case-insensitive substring match; an empty needle matches everything.
 int ci_contains(const char *hay, const char *needle);
 
@@ -62,3 +66,22 @@ int rewrite_bookmarks(const char *path, char **bm, size_t n);
 // Write the current directory to the file named by CD_FILE_ENV. Returns 0,
 // or -1 with errno set and no file left behind.
 int quit_to_pwd(void);
+
+typedef struct {
+  char *path;
+  char *label; // branch name, "detached <commit>", or "bare"
+  int bare;    // label can't tell: a branch may be called "bare"
+} worktree;
+
+// Parse the output of git worktree list --porcelain, whose lines end in delim
+// (NUL with -z). Malloc'd, never NULL.
+worktree *parse_worktrees(FILE *f, int delim, size_t *n_out);
+
+// The worktrees of the repository holding the current directory. On failure,
+// returns NULL and points *why at a message for the user.
+worktree *read_worktrees(size_t *n_out, const char **why);
+void free_worktrees(worktree *wt, size_t n);
+
+// Index of the worktree that dir is in, or n. Worktrees can be nested; the
+// innermost one wins.
+size_t find_worktree(const worktree *wt, size_t n, const char *dir);

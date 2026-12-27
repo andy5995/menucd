@@ -39,6 +39,14 @@
 #define PATH_MAX 4096
 #endif
 
+#define MENU_MARK " > "
+
+// Columns a worktree's path always gets, however long its branch name is.
+enum { MIN_PATH_COLS = 10 };
+
+// Bytes for a search filter, including the final NUL.
+enum { QUERY_SIZE = 128 };
+
 enum {
   PAIR_BAR = 1,
   PAIR_HELP,
@@ -48,6 +56,7 @@ typedef enum {
   E_PARENT,
   E_BOOKMARK,
   E_DIR,
+  E_WORKTREE,
   E_INFO,
 } etype;
 
@@ -68,11 +77,18 @@ typedef struct {
   size_t n_entries;
 } listing;
 
+typedef enum {
+  VIEW_DIRS, // bookmarks and subdirectories
+  VIEW_WORKTREES,
+} view;
+
 typedef struct {
   int color;
+  view view;
   int search_mode;
-  char query[128];
-  char status[256]; // shown in the bottom bar until the next key press
+  char query[QUERY_SIZE];
+  char dirs_query[QUERY_SIZE]; // the VIEW_DIRS filter, kept while in another view
+  char status[256];            // shown in the bottom bar until the next key press
   int running;
   int no_wrapper;     // 'q' was pressed without the shell function
   char *bookmarks;    // the bookmarks file, or NULL
@@ -98,11 +114,12 @@ static void show_help(void) {
       "menucd key bindings",
       "",
       "  Up/Down, PgUp/PgDn   move the selection",
-      "  Backspace            go up to the parent directory",
+      "  Backspace            go up, or back from worktrees",
       "  Enter                cd into the selected item",
-      "  s                    save current dir as a bookmark",
+      "  s                    bookmark this dir or the worktree",
       "  d                    delete the bookmark under cursor",
       "  /                    search / filter as you type",
+      "  w                    git worktrees only / back",
       "  q                    quit to the current directory",
       "  x / ESC              cancel (no directory change)",
       "  ?                    this help",
@@ -153,18 +170,38 @@ static void draw_footer(const ui_state *ui) {
   else if (ui->search_mode)
     draw_bar(row, attr, " Search: %s  (Enter accept, ESC clear)", ui->query);
   else if (ui->query[0])
-    draw_bar(row, attr, " filter: %s | / edit | Enter cd | s save | d del | q quit | x cancel",
-             ui->query);
+    draw_bar(row, attr, " filter: %s | / edit | Enter cd | s save | %s | q quit | x cancel",
+             ui->query, ui->view == VIEW_WORKTREES ? "w back" : "d del");
   else
-    draw_bar(row, attr, " Enter cd | / search | s save | d del | q quit | x cancel | ? help");
+    draw_bar(row, attr, " Enter cd | / search | s save | %s | q quit | x cancel | ? help",
+             ui->view == VIEW_WORKTREES ? "w back" : "d del | w git");
+}
+
+static void show_status(ui_state *ui, const char *message) {
+  snprintf(ui->status, sizeof ui->status, "%s", message);
+  draw_footer(ui);
+  refresh();
 }
 
 // Beep and leave "what: <strerror(err)>" in the bottom bar.
 static void report_error(ui_state *ui, const char *what, int err) {
-  snprintf(ui->status, sizeof ui->status, "%s: %s", what, strerror(err));
+  char message[sizeof ui->status];
+  snprintf(message, sizeof message, "%s: %s", what, strerror(err));
   beep();
-  draw_footer(ui);
-  refresh();
+  show_status(ui, message);
+}
+
+// The worktree view starts without a filter. Going back restores the one the
+// directory view had.
+static void set_view(ui_state *ui, view v) {
+  if (v == VIEW_WORKTREES) {
+    strcpy(ui->dirs_query, ui->query);
+    ui->query[0] = '\0';
+  } else {
+    strcpy(ui->query, ui->dirs_query);
+  }
+  ui->view = v;
+  ui->search_mode = 0;
 }
 
 static entry *add_entry(listing *l, etype type, const char *prefix, const char *text,
@@ -207,6 +244,35 @@ static int build_listing(listing *l, const char *bookmarks, const char *query, i
   return 0;
 }
 
+// Build one row per worktree matching the query: "path (branch)". On failure,
+// returns -1 and points *why at a message for the user.
+static int build_worktrees(listing *l, const char *query, const char *cwd, const char **why) {
+  memset(l, 0, sizeof *l);
+  size_t n;
+  worktree *wt = read_worktrees(&n, why);
+  if (wt == NULL)
+    return -1;
+
+  size_t here = find_worktree(wt, n, cwd);
+  l->entries = xcalloc(n + 1, sizeof *l->entries);
+  for (size_t i = 0; i < n; i++) {
+    if (!ci_contains(wt[i].path, query) && !ci_contains(wt[i].label, query))
+      continue;
+    char *label = xasprintf(" (%s%s)", wt[i].label, i == here ? ", current" : "");
+
+    // Shorten the path, not the branch, when the row is too wide.
+    int room = COLS - text_width(MENU_MARK) - text_width(label);
+    char *path = fit_path(wt[i].path, room > MIN_PATH_COLS ? room : MIN_PATH_COLS);
+    add_entry(l, E_WORKTREE, path, label, wt[i].path);
+    free(path);
+    free(label);
+  }
+  if (l->n_entries == 0)
+    add_entry(l, E_INFO, "", "(no matches)", NULL);
+  free_worktrees(wt, n);
+  return 0;
+}
+
 static void free_strings(char **a, size_t n) {
   for (size_t i = 0; i < n; i++)
     free(a[i]);
@@ -225,9 +291,16 @@ static void free_listing(listing *l) {
 
 // new_item() returns NULL for text it considers unprintable, such as a name
 // with a newline in it, and a NULL item would end the menu there. Only the
-// displayed text is altered; the entry keeps the real path.
+// displayed text is altered; the entry keeps the real path. The last resort is
+// for a menu library without wide characters, which accepts only ASCII.
 static ITEM *make_item(entry *en) {
   ITEM *item = new_item(en->display, "");
+  if (item == NULL) {
+    char *shown = fit_path(en->display, INT_MAX);
+    free(en->display);
+    en->display = shown;
+    item = new_item(en->display, "");
+  }
   if (item == NULL) {
     for (char *p = en->display; *p != '\0'; p++)
       if (*p < ' ' || *p > '~')
@@ -290,12 +363,16 @@ static int search_key(ui_state *ui, int c) {
   return 1;
 }
 
-// chdir to path. Returns 1 when the listing must be rebuilt.
+// chdir to path and list it. Returns 1 when the listing must be rebuilt.
 static int go_to(ui_state *ui, const char *path) {
-  if (change_dir(path) == 0)
-    return 1;
-  report_error(ui, "Cannot open directory", errno);
-  return 0;
+  if (change_dir(path) != 0) {
+    report_error(ui, "Cannot open directory", errno);
+    return 0;
+  }
+  if (ui->view != VIEW_DIRS)
+    set_view(ui, VIEW_DIRS);
+  ui->query[0] = '\0'; // it was typed for another directory
+  return 1;
 }
 
 // Ask, then delete the bookmark behind en. The listing must be rebuilt after.
@@ -323,7 +400,8 @@ static void read_cwd(ui_state *ui) {
 static int has_parent(const ui_state *ui) { return strcmp(ui->cwd, "/") != 0; }
 
 static void draw_header(const ui_state *ui) {
-  draw_bar(0, ui->color ? COLOR_PAIR(PAIR_BAR) | A_BOLD : A_NORMAL, " menucd %s", VERSION);
+  draw_bar(0, ui->color ? COLOR_PAIR(PAIR_BAR) | A_BOLD : A_NORMAL, " menucd %s%s", VERSION,
+           ui->view == VIEW_WORKTREES ? "  git worktrees" : "");
   attron(A_BOLD);
   mvprintw(1, 0, "PWD: ");
   int room = COLS - getcurx(stdscr);
@@ -335,6 +413,30 @@ static void draw_header(const ui_state *ui) {
   attroff(A_BOLD);
 }
 
+// Bookmark the current directory or, in the worktree view, the selected
+// worktree. Returns 1 when the listing must be rebuilt.
+static int bookmark(ui_state *ui, const entry *en) {
+  const char *path = ui->cwd;
+  int err = ui->cwd_err;
+  if (ui->view == VIEW_WORKTREES) {
+    if (en == NULL || en->path == NULL)
+      return 0;
+    path = en->path;
+    err = 0;
+  }
+  if (err == 0 && save_bookmark(ui->bookmarks, path) != 0)
+    err = errno;
+  if (err != 0) {
+    report_error(ui, "Bookmark not saved", err);
+    return 0;
+  }
+  if (ui->view == VIEW_WORKTREES) {
+    show_status(ui, "Bookmark saved"); // this view doesn't list it
+    return 0;
+  }
+  return 1;
+}
+
 // Handle a key outside search mode. en is the selected row, or NULL. Returns 1
 // when the listing must be rebuilt.
 static int normal_key(ui_state *ui, listing *l, const entry *en, int c) {
@@ -342,7 +444,14 @@ static int normal_key(ui_state *ui, listing *l, const entry *en, int c) {
   case KEY_BACKSPACE: // go up, like selecting ".."
   case 127:
   case 8:
+    if (ui->view == VIEW_WORKTREES) {
+      set_view(ui, VIEW_DIRS);
+      return 1;
+    }
     return has_parent(ui) && go_to(ui, "..");
+  case 'w':
+    set_view(ui, ui->view == VIEW_WORKTREES ? VIEW_DIRS : VIEW_WORKTREES);
+    return 1;
   case '/':
     ui->search_mode = 1;
     return 1;
@@ -351,14 +460,8 @@ static int normal_key(ui_state *ui, listing *l, const entry *en, int c) {
     return 1;
   case '\n':
     return en != NULL && en->path != NULL && go_to(ui, en->path);
-  case 's': {
-    int err = ui->cwd_err;
-    if (err == 0 && save_bookmark(ui->bookmarks, ui->cwd) != 0)
-      err = errno;
-    if (err != 0)
-      report_error(ui, "Bookmark not saved", err);
-    return err == 0;
-  }
+  case 's':
+    return bookmark(ui, en);
   case 'd':
     if (en == NULL || en->type != E_BOOKMARK)
       return 0;
@@ -440,7 +543,15 @@ int main(int argc, char **argv) {
     read_cwd(&ui);
 
     listing l;
-    if (build_listing(&l, ui.bookmarks, ui.query, has_parent(&ui)) != 0) {
+    if (ui.view == VIEW_WORKTREES) {
+      const char *why;
+      if (build_worktrees(&l, ui.query, ui.cwd, &why) != 0) {
+        set_view(&ui, VIEW_DIRS);
+        beep();
+        show_status(&ui, why);
+        continue;
+      }
+    } else if (build_listing(&l, ui.bookmarks, ui.query, has_parent(&ui)) != 0) {
       int err = errno;
       endwin(); // leave the alternate screen, or the message is lost with it
       fprintf(stderr, "menucd: %s: %s\n", ui.cwd, strerror(err));
@@ -460,7 +571,7 @@ int main(int argc, char **argv) {
       sub_h = 1;
 
     set_menu_format(menu, sub_h, 1);
-    set_menu_mark(menu, " > ");
+    set_menu_mark(menu, MENU_MARK);
     set_menu_fore(menu, A_REVERSE | A_BOLD);
     set_menu_back(menu, A_BOLD);
 

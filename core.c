@@ -7,18 +7,24 @@
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <wchar.h>
+#include <wctype.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+
+// Characters of a commit hash to show for a detached worktree.
+enum { SHORT_HASH_LEN = 7 };
 
 // No endwin() here: the curses front-end registers atexit(endwin), so the
 // terminal is restored on this exit() without coupling core to curses.
@@ -79,10 +85,11 @@ int ci_contains(const char *hay, const char *needle) {
   return 0;
 }
 
-char *fit_path(const char *path, int cols) {
-  char *text = xstrdup(path);
+// Replace the unprintable bytes of text with '?', and return its width in
+// screen columns. widths gets the width of each character at its first byte;
+// its other bytes keep the 0 they start with.
+static int measure(char *text, int *widths) {
   size_t len = strlen(text);
-  int *widths = xcalloc(len + 1, sizeof *widths); // by byte; 0 inside a character
   int total = 0;
 
   mbstate_t state;
@@ -95,7 +102,7 @@ char *fit_path(const char *path, int cols) {
       memset(&state, 0, sizeof state);
       n = 1;
     } else {
-      w = wcwidth(wc);
+      w = iswprint((wint_t)wc) ? wcwidth(wc) : -1;
     }
     if (w < 0) {
       // Not printable: show one '?' per byte.
@@ -110,6 +117,23 @@ char *fit_path(const char *path, int cols) {
     total += w;
     i += n;
   }
+  return total;
+}
+
+int text_width(const char *text) {
+  char *copy = xstrdup(text);
+  int *widths = xcalloc(strlen(copy) + 1, sizeof *widths);
+  int total = measure(copy, widths);
+  free(widths);
+  free(copy);
+  return total;
+}
+
+char *fit_path(const char *path, int cols) {
+  char *text = xstrdup(path);
+  size_t len = strlen(text);
+  int *widths = xcalloc(len + 1, sizeof *widths);
+  int total = measure(text, widths);
 
   size_t start = 0;
   const char *mark = "";
@@ -356,4 +380,180 @@ int quit_to_pwd(void) {
     return -1;
   }
   return 0;
+}
+
+// Return the rest of line if it starts with prefix, else NULL.
+static const char *after(const char *line, const char *prefix) {
+  size_t n = strlen(prefix);
+  return strncmp(line, prefix, n) == 0 ? line + n : NULL;
+}
+
+// Takes ownership of label.
+static void set_label(worktree *w, char *label) {
+  free(w->label);
+  w->label = label;
+}
+
+worktree *parse_worktrees(FILE *f, int delim, size_t *n_out) {
+  size_t cap = 8;
+  size_t n = 0;
+  worktree *a = xmalloc(cap * sizeof *a);
+  char *line = NULL;
+  size_t len = 0;
+  ssize_t r;
+  char commit[SHORT_HASH_LEN + 1] = "";
+  while ((r = getdelim(&line, &len, delim, f)) != -1) {
+    if (r > 0 && line[r - 1] == delim)
+      line[r - 1] = '\0';
+
+    const char *v;
+    if ((v = after(line, "worktree ")) != NULL) {
+      if (n == cap) {
+        cap *= 2;
+        a = xrealloc(a, cap * sizeof *a);
+      }
+      a[n].path = xstrdup(v);
+      a[n].label = xstrdup("");
+      a[n].bare = 0;
+      n++;
+      commit[0] = '\0';
+    } else if (n == 0) {
+      continue;
+    } else if ((v = after(line, "HEAD ")) != NULL) {
+      snprintf(commit, sizeof commit, "%.*s", SHORT_HASH_LEN, v);
+    } else if ((v = after(line, "branch ")) != NULL) {
+      const char *name = after(v, "refs/heads/");
+      set_label(&a[n - 1], xstrdup(name ? name : v));
+    } else if (strcmp(line, "detached") == 0) {
+      set_label(&a[n - 1], xasprintf("detached %s", commit));
+    } else if (strcmp(line, "bare") == 0) {
+      set_label(&a[n - 1], xstrdup("bare"));
+      a[n - 1].bare = 1;
+    }
+  }
+  free(line);
+  *n_out = n;
+  return a;
+}
+
+// Run a git command and return its output without the final newline, or NULL
+// if it failed.
+static char *git_output(const char *command) {
+  FILE *p = popen(command, "r");
+  if (p == NULL)
+    return NULL;
+  char *out = NULL;
+  size_t len = 0;
+  ssize_t r = getdelim(&out, &len, '\0', p); // no NUL in the output: read it all
+  if (pclose(p) != 0 || r < 1) {
+    free(out);
+    return NULL;
+  }
+  if (out[r - 1] == '\n')
+    out[r - 1] = '\0';
+  return out;
+}
+
+// For a submodule, or a repository made with --separate-git-dir, git lists its
+// internal directory as the main worktree. Put the real checkout there, or
+// remove the row if git can't tell where that is.
+static void fix_main_worktree(worktree *wt, size_t *n) {
+  if (*n == 0 || wt[0].bare)
+    return;
+  char *dot_git = xasprintf("%s/.git", wt[0].path);
+  struct stat st;
+  int is_checkout = lstat(dot_git, &st) == 0;
+  free(dot_git);
+  if (is_checkout)
+    return;
+
+  // Passed through the environment, so the path needs no shell quoting.
+  setenv("MENUCD_GIT_DIR", wt[0].path, 1);
+  char *top = git_output("git -C \"$MENUCD_GIT_DIR\" rev-parse --show-toplevel 2>/dev/null");
+  unsetenv("MENUCD_GIT_DIR");
+  if (top == NULL)
+    top = git_output("git rev-parse --show-toplevel 2>/dev/null");
+
+  int listed = 0;
+  for (size_t i = 1; top != NULL && i < *n; i++)
+    listed |= strcmp(wt[i].path, top) == 0;
+  if (top != NULL && !listed) {
+    free(wt[0].path);
+    wt[0].path = top;
+    return;
+  }
+  free(top);
+  free(wt[0].path);
+  free(wt[0].label);
+  (*n)--;
+  memmove(wt, wt + 1, *n * sizeof *wt);
+}
+
+static worktree *list_worktrees(const char *command, int delim, size_t *n, int *status) {
+  FILE *p = popen(command, "r");
+  if (p == NULL) {
+    *status = -1;
+    return NULL;
+  }
+  worktree *wt = parse_worktrees(p, delim, n);
+  *status = pclose(p);
+  if (*status == 0)
+    return wt;
+  free_worktrees(wt, *n);
+  return NULL;
+}
+
+worktree *read_worktrees(size_t *n_out, const char **why) {
+  // sh may complain on the terminal itself when its directory is gone.
+  char cwd[PATH_MAX];
+  if (getcwd(cwd, sizeof cwd) == NULL) {
+    *why = "The current directory can't be read";
+    return NULL;
+  }
+
+  // A window resize would interrupt reading from git and cut the list short.
+  sigset_t winch, old;
+  sigemptyset(&winch);
+  sigaddset(&winch, SIGWINCH);
+  sigprocmask(SIG_BLOCK, &winch, &old);
+
+  int status;
+  worktree *wt =
+      list_worktrees("git worktree list --porcelain -z 2>/dev/null", '\0', n_out, &status);
+  // git older than 2.36 has no -z and exits with 129, its usage error.
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 129)
+    wt = list_worktrees("git worktree list --porcelain 2>/dev/null", '\n', n_out, &status);
+  if (wt != NULL)
+    fix_main_worktree(wt, n_out);
+
+  sigprocmask(SIG_SETMASK, &old, NULL);
+
+  if (wt == NULL) {
+    // 127 is the shell's "command not found".
+    int missing = WIFEXITED(status) && WEXITSTATUS(status) == 127;
+    *why = missing ? "git is not installed" : "git found no usable repository here";
+  }
+  return wt;
+}
+
+void free_worktrees(worktree *wt, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    free(wt[i].path);
+    free(wt[i].label);
+  }
+  free(wt);
+}
+
+size_t find_worktree(const worktree *wt, size_t n, const char *dir) {
+  size_t best = n;
+  size_t best_len = 0;
+  for (size_t i = 0; i < n; i++) {
+    const char *rest = after(dir, wt[i].path);
+    size_t len = strlen(wt[i].path);
+    if (rest != NULL && (*rest == '\0' || *rest == '/') && len > best_len) {
+      best = i;
+      best_len = len;
+    }
+  }
+  return best;
 }
