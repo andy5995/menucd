@@ -1,4 +1,4 @@
-v0.3.0
+v0.3.0 / 2026-12-28
 
   * rewrite as a C/ncurses program; no longer needs dialog
   * the shell function now comes from 'menucd --init'; replace your old one
