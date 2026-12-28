@@ -1,7 +1,7 @@
 project(
     'menucd',
     'c',
-    version: '0.3.0',
+    version: '0.3.1-dev',
     meson_version: '>= 0.59.0',
     default_options: [
         'c_std=gnu99',
